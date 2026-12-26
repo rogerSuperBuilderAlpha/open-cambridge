@@ -1,3 +1,4 @@
+import { shapeCrown } from "./tree-records.mjs";
 // Distances in feet. Tree caliper is the diameter at breast height, in inches.
 // Foliage, bark and shadows are generated locally. No image requests at runtime.
 const TAU = 2 * Math.PI;
@@ -87,7 +88,7 @@ function bark(T) {
 // their twigs. Backlit edges, dark undersides and veins survive at eye level.
 function bough(g, variant) {
   const r = random(5733 + 617 * variant),
-    bush = variant >= 4;
+    bush = variant === 4 || variant === 5;
   const branch = (x, y, u, v, w, color) => {
     g.strokeStyle = color;
     g.lineWidth = w;
@@ -110,6 +111,36 @@ function bough(g, variant) {
     g.fillStyle = "rgb(" + R + "," + G + "," + B + ")";
     g.beginPath();
     g.moveTo(x, y);
+    if (variant === 6) {
+      // A short petiole and two lobes with a shallow central notch.
+      g.lineTo(x+dx*.36,y+dy*.36);
+      for (const [u,v] of [[.76,.87],[1,.65],[1.09,.2],[.86,0],[1.09,-.2],[1,-.65],[.76,-.87],[.36,0]])
+        g.lineTo(x+dx*u+wx*v,y+dy*u+wy*v);
+      g.fill();
+      return;
+    }
+    if (variant === 7) {
+      // Needled spray on a short woody shoot.
+      for (let i=0; i<7; i++) {
+        const u=i*.1, side=i%2 ? 1 : -1;
+        g.moveTo(x+u*dx,y+u*dy);
+        g.lineTo(x+(u+.51)*dx+side*wx*.52,y+(u+.51)*dy+side*wy*.52);
+        g.lineTo(x+(u+.18)*dx,y+(u+.18)*dy);
+      }
+      g.fill();
+      return;
+    }
+    if (variant === 8) {
+      // Smaller, paired leaflets leave more daylight through a fine crown.
+      for (const side of [-1,1]) for (let i=0;i<3;i++) {
+        const u=.32*i, ox=x+u*dx, oy=y+u*dy;
+        g.moveTo(ox,oy);
+        g.quadraticCurveTo(ox+dx*.055+wx*.44*side,oy+dy*.055+wy*.44*side,ox+dx*.37+wx*.48*side,oy+dy*.37+wy*.48*side);
+        g.quadraticCurveTo(ox+dx*.29+wx*.04*side,oy+dy*.29+wy*.04*side,ox,oy);
+      }
+      g.fill();
+      return;
+    }
     g.quadraticCurveTo(x + dx * 0.45 + wx, y + dy * 0.45 + wy, x + dx, y + dy);
     g.quadraticCurveTo(x + dx * 0.61 - wx * 0.85, y + dy * 0.61 - wy * 0.85, x, y);
     g.fill();
@@ -161,8 +192,8 @@ function bough(g, variant) {
   }
 }
 function foliage(T) {
-  return sheet(T, 1536, 1024, (g) => {
-    for (let k = 0; k < 6; k++) {
+  return sheet(T, 1536, 1536, (g) => {
+    for (let k = 0; k < 9; k++) {
       g.save();
       g.translate((k % 3) * 512 + 256, Math.floor(k / 3) * 512 + 256);
       g.scale(0.93, 0.93);
@@ -199,9 +230,12 @@ function shade(T) {
   });
 }
 
-// All streetscape objects share three batches. With a numeric curb coordinate
-// ground shade is split into correctly elevated sidewalk and asphalt patches.
-export function greenery(T, scene, curb = 0, { castShadows = false } = {}) {
+// The painted sheets are deterministic and shared. Geometry and lighting stay per block.
+const textures = new WeakMap();
+
+// The geometry pass needs only Vector3. A positive curb splits ground shade
+// into correctly elevated sidewalk and asphalt patches.
+function treeGeometry(T, curb, castShadows) {
   const pt = (x, y, z) => new T.Vector3(x, y, z);
   const batch = () => ({ pos: [], col: [], uv: [], ix: [] });
   const wood = batch(),
@@ -235,9 +269,10 @@ export function greenery(T, scene, curb = 0, { castShadows = false } = {}) {
   }
   // Axes are intentionally oblique so crown texture remains visible from below.
   // Signed position within the tree, independent of sprite orientation.
-  const crownVectors = [];
+  const crownVectors = [], autumnColors = [];
   let crown;
   function card(c, w, h, az, tilt, roll, tone, variant, palette) {
+    variant = crown?.spray ?? variant;
     const a = pt(Math.cos(az), 0, -Math.sin(az));
     const b = pt(Math.sin(az) * Math.sin(tilt), Math.cos(tilt), Math.cos(az) * Math.sin(tilt));
     const side = a
@@ -255,12 +290,13 @@ export function greenery(T, scene, curb = 0, { castShadows = false } = {}) {
         p.addScaledVector(side.clone().cross(up).normalize(), w * (0.14 + 0.05 * Math.cos(az)));
       if (crown) crownVectors.push((p.x-crown.x)/crown.r, (p.y-crown.y)/crown.r, (p.z-crown.z)/crown.r);
       else crownVectors.push(0,0,0);
+      autumnColors.push(crown?.tone ?? 1);
       const l = tone * (0.68 + v * 0.54);
       return vert(
         leaves,
         p,
         ((variant % 3) + 0.005 + u * 0.99) / 3,
-        ((variant < 3 ? 1 : 0) + 0.005 + v * 0.99) / 2,
+        ((2 - Math.floor(variant / 3)) + 0.005 + v * 0.99) / 3,
         l * palette[0],
         l * palette[1],
         l * palette[2],
@@ -310,7 +346,16 @@ export function greenery(T, scene, curb = 0, { castShadows = false } = {}) {
       last = start;
     }
   }
-  function tree(x, z, dbh = 14) {
+  function tree(x, z, dbh = 14, distant = false, form = "", record = -1) {
+    const stems = wood.pos.length, spraysStart = leaves.pos.length;
+    const firstWood = wood.ix.length / 3, firstLeaf = leaves.ix.length / 3;
+    function finishTree() {
+      if (record < 0) return;
+      shapeCrown(wood, stems, x, z, bottom, size, form, false);
+      shapeCrown(leaves, spraysStart, x, z, bottom, size, form, true);
+      (wood.ranges ??= []).push(firstWood, wood.ix.length / 3, record);
+      (leaves.ranges ??= []).push(firstLeaf, leaves.ix.length / 3, record);
+    }
     const d = clamp(Number(dbh) || 14, 4, 40);
     const r = random((Math.round(x * 131 + z * 32277) ^ Math.round(919 * d)) | 0);
     const radius = d / 28;
@@ -319,7 +364,12 @@ export function greenery(T, scene, curb = 0, { castShadows = false } = {}) {
     const center = bottom + size * 0.94;
     const sx = (r() - 0.5) * 2.6,
       sz = (r() - 0.5) * 2.6;
-    crown = {x:x+sx, y:center, z:z+sz, r:size};
+    crown = {x:x+sx, y:center, z:z+sz, r:size, tone:random(Math.round(x*1573-z*991))()};
+    // Keep evergreen habit and separate fan-shaped gold from maple reds.
+    if (form === "cone") { crown.tone = 1; crown.spray = 7; }
+    if (form === "fan") { crown.tone = .54; crown.spray = 6; }
+    if (form === "airy") crown.spray = 8;
+    if (form === "rounded") crown.tone *= .42;
     const p0 = pt(x, 0, z);
     const palette = [
       [1.12, 1, 0.81],
@@ -327,6 +377,43 @@ export function greenery(T, scene, curb = 0, { castShadows = false } = {}) {
       [1.21, 1.09, 0.81],
       [0.83, 0.88, 0.77],
     ][Math.floor(r() * 4)];
+    function conifer() {
+      // A single leader and whorls of drooping branches, with one taper
+      // shared by the near geometry and the inexpensive distant sprays.
+      const base = bottom*.47, top = bottom + size*1.99;
+      const leader = (y) => pt(x + sx*y/top, y, z + sz*y/top);
+      limb([leader(center),leader(top)], [radius*.22,.025], 5, r);
+      const levels = distant ? 5 : 10;
+      for (let k=0; k<levels; k++) {
+        const t=k/(levels-1), y=base+(top-base)*t;
+        const origin=leader(y);
+        const spread=size*(.67-.46*t);
+        for(let j=0; j<(distant?3:6); j++){
+          const a=k*2.4+j*TAU/(distant?3:6)+.14*r();
+          const tip=origin.clone().add(pt(Math.sin(a)*spread, -spread*(.12+r()*.17), Math.cos(a)*spread));
+          if(!distant)limb([origin,tip], [radius*(.23-.12*t),.018], 4, r);
+          const at=origin.clone().lerp(tip,.61);
+          card(at,spread*(distant?2.35:1.88),size*(distant?1.31:.82),a,.43+r()*.6,(r()-.5)*.46,.69+.46*t,7,palette);
+        }
+      }
+      finishTree();
+      crown = null;
+      if (!distant) shadePatch(x-size*.73,z-size*.42,size*2.15,size*1.95,.5);
+      return;
+    }
+    if (distant) {
+      limb([p0, pt(x+sx, center, z+sz)], [radius, radius*.55], 5, r);
+      if (form === "cone") return conifer();
+      for (let n=0;n<11;n++) {
+        const angle = n * 2.4;
+        const shell = n < 8 ? .46*size : .21*size;
+        const c = pt(x+sx+Math.sin(angle)*shell, center+size*(n/11-.42), z+sz+Math.cos(angle)*shell);
+        card(c, size*1.57, size*1.43, angle, 1.02+.5*r(), r()-.5, .65+.046*n, n%4, palette);
+      }
+      finishTree();
+      crown=null;
+      return;
+    }
     const trunk = [],
       widths = [];
     const heights = [
@@ -356,6 +443,7 @@ export function greenery(T, scene, curb = 0, { castShadows = false } = {}) {
       );
     }
     limb(trunk, widths, 12, r, true);
+    if (form === "cone") return conifer();
     const bearing = r() * TAU;
     const branchCount = d > 20 ? 8 : d > 11 ? 7 : 5;
     for (let i = 0; i < branchCount; i++) {
@@ -467,6 +555,7 @@ export function greenery(T, scene, curb = 0, { castShadows = false } = {}) {
       );
     }
     crown = null;
+    finishTree();
     const reach = center * (0.3 + r() * 0.12);
     shadePatch(x - reach, z - reach * 0.59, size * 2.96, size * 2.74, 0.4);
     shadePatch(x - reach * 0.8, z - reach * 0.67, size * 2.2, size * 2.2, 0.16);
@@ -521,57 +610,135 @@ export function greenery(T, scene, curb = 0, { castShadows = false } = {}) {
     shadePatch(x - 0.1 * h, z - 0.07 * h, w * 1.94, w * 1.62, 0.76, true);
     shadePatch(x, z, w * 1.19, w * 1.13, 0.54, true);
   }
-  function finish() {
-    function mount(name, b, map, params, alpha = false) {
-      if (!b.ix.length) return;
+  function pack(b) {
+    if (!b.ix.length) return null;
+    // Every vertex is indexed. Three reserves index 65535 for primitive restart.
+    const Index = b.pos.length / 3 > 65535 ? Uint32Array : Uint16Array;
+    const data = {
+      pos: new Float32Array(b.pos),
+      uv: new Float32Array(b.uv),
+      ix: new Index(b.ix),
+    };
+    if (b.ranges?.length) {
+      data.ranges = new Uint32Array(b.ranges);
+      b.ranges.length = 0;
+    }
+    if (b === shadows) {
+      data.col = new Float32Array((b.col.length / 3) * 4).fill(1);
+      for (let i = 0; i < b.col.length; i += 3) data.col[(i / 3) * 4 + 3] = b.col[i];
+    } else data.col = new Float32Array(b.col);
+    if (b === leaves) {
+      data.crownOffset = new Float32Array(crownVectors);
+      data.leafTone = new Float32Array(autumnColors);
+      crownVectors.length = autumnColors.length = 0;
+    }
+    b.ix.length = b.uv.length = b.col.length = b.pos.length = 0;
+    return data;
+  }
+  const collect = () => ({ wood: pack(wood), leaves: pack(leaves), shadows: pack(shadows) });
+  return { tree, shrub, collect };
+}
+
+// Ordered [x, z, caliper, distant?] tuples use exactly the same units and
+// defaults as tree(). All transferable arrays own their entire buffers.
+export function generateTrees(T, points, curb = 0, castShadows = false) {
+  // Shrubs share the tree worker and batches. A string tag distinguishes
+  // their width/height arguments from the normal numeric tree records.
+  const { tree, shrub, collect } = treeGeometry(T, curb, castShadows);
+  for (const point of points) {
+    if (point[0] === "shrub") shrub(point[1], point[2], point[3], point[4]);
+    else tree(...point);
+  }
+  return collect();
+}
+
+export function treeTransfers(buffers) {
+  return Object.values(buffers).flatMap((batch) =>
+    batch ? Object.values(batch).map((array) => array.buffer) : [],
+  );
+}
+
+export function greenery(T, scene, curb = 0, { castShadows = false } = {}) {
+  const { tree, shrub, collect } = treeGeometry(T, curb, castShadows);
+  function finish(buffers) {
+    const { wood, leaves, shadows } = buffers ?? collect();
+    function mount(name, b, paint, params, alpha = false) {
+      if (!textures.has(T)) textures.set(T, new Map());
+      const maps = textures.get(T);
+      if (!maps.has(paint)) maps.set(paint, paint(T));
+      const map = maps.get(paint);
       const g = new T.BufferGeometry();
-      g.setAttribute("position", new T.Float32BufferAttribute(b.pos, 3));
-      g.setAttribute("uv", new T.Float32BufferAttribute(b.uv, 2));
-      if (alpha) {
-        const c = [];
-        for (let i = 0; i < b.col.length; i += 3) c.push(1, 1, 1, b.col[i]);
-        g.setAttribute("color", new T.Float32BufferAttribute(c, 4));
-      } else g.setAttribute("color", new T.Float32BufferAttribute(b.col, 3));
-      g.setIndex(b.ix);
+      // Wrap the exact-size buffers without copying the transferred arrays.
+      g.setAttribute("position", new T.Float32BufferAttribute(b.pos.buffer, 3));
+      g.setAttribute("uv", new T.Float32BufferAttribute(b.uv.buffer, 2));
+      g.setAttribute("color", new T.Float32BufferAttribute(b.col.buffer, alpha ? 4 : 3));
+      const Index = b.ix instanceof Uint32Array ? T.Uint32BufferAttribute : T.Uint16BufferAttribute;
+      g.setIndex(new Index(b.ix.buffer, 1));
       const m = new T.MeshBasicMaterial({ map, vertexColors: true, ...params });
+      m.userData.sharedMap = true;
       if (b === leaves) {
-        g.setAttribute("crownOffset", new T.Float32BufferAttribute(crownVectors, 3));
+        g.setAttribute("crownOffset", new T.Float32BufferAttribute(b.crownOffset.buffer, 3));
+        g.setAttribute("leafTone", new T.Float32BufferAttribute(b.leafTone.buffer, 1));
         const light = new T.Vector3(205,150,90).normalize();
+        const autumn = m.userData.autumn = {value: false};
         m.userData.crownSun = light;
+        const dim = (m.userData.crownDim = { value: 0 });
         m.onBeforeCompile = (shader) => {
           shader.uniforms.crownSun = {value:light};
-          shader.vertexShader = "attribute vec3 crownOffset; uniform vec3 crownSun;\n" +
+          shader.uniforms.crownDim = dim;
+          shader.uniforms.autumn = autumn;
+          shader.fragmentShader = "uniform bool autumn; varying float season;\n" +
+            shader.fragmentShader.replace("#include <color_fragment>", `
+              #include <color_fragment>
+              if (autumn && season < .87) {
+                float l = dot(diffuseColor.rgb,vec3(.27,.64,.09));
+                vec3 rust = mix(vec3(2.35,.255,.04), vec3(1.96,.105,.038), min(1.,season * 3.));
+                vec3 gold = mix(vec3(2.49,.79,.054),vec3(1.9,1.27,.083),season);
+                vec3 amber = mix(rust,gold,smoothstep(.18,.38,season));
+                diffuseColor.rgb = mix(l*amber, diffuseColor.rgb*.72,smoothstep(.68,.87,season));
+              }`);
+          shader.vertexShader = "attribute float leafTone; varying float season; attribute vec3 crownOffset; uniform vec3 crownSun; uniform float crownDim;\n" +
             shader.vertexShader.replace("#include <color_vertex>", `
               #include <color_vertex>
+              season = leafTone;
               float radius = length(crownOffset);
               if (radius > .001) {
                 vec3 outward = crownOffset / radius;
                 float edge = smoothstep(.24,1.05,radius);
                 float sunward = max(dot(outward,crownSun),0.);
                 vec3 sight = normalize(cameraPosition - (modelMatrix * vec4(position,1.)).xyz);
-                float scatter = pow(max(dot(-sight,crownSun),0.),3.);
-                vColor.rgb *= vec3(.59 + edge * (.30 + sunward * .51))
-                  + vec3(.52,.42,.12) * edge * (scatter + .23 * sunward);
+                // Deep pine beneath, clear leaf green through the middle, golden olive on top.
+                float height = smoothstep(-.62,.95,crownOffset.y + .34*sunward);
+                vec3 body = mix(mix(vec3(.26,.41,.38),vec3(.74,.80,.62),smoothstep(0.,.55,height)),
+                                vec3(1.30,1.10,.66),smoothstep(.45,1.,height));
+                // Light coming through the leaves when the sun is behind the crown.
+                float through = pow(clamp(dot(-sight,crownSun),0.,1.),3.);
+                float thin = edge*(.35+.65*height);
+                vec3 lit = body*(.62+edge*(.20+sunward*.34))
+                  + vec3(1.05,.74,.10)*thin*(1.15*through+.16*sunward);
+                // After dark the crowns flatten, or their undersides would close up to black.
+                vec3 dark = vec3(.59+edge*(.30+sunward*.51)) + vec3(.52,.42,.12)*edge*(through+.23*sunward);
+                vColor.rgb *= mix(lit,dark,crownDim);
               }`);
         };
       }
       const mesh = new T.Mesh(g, m);
       mesh.castShadow = castShadows;
       mesh.name = name;
+      if (b.ranges) mesh.userData.treeRanges = b.ranges;
       scene.add(mesh);
-      b.ix.length = b.uv.length = b.col.length = b.pos.length = 0;
     }
-    if (wood.ix.length) mount("Street trees • bark", wood, bark(T), {});
-    if (leaves.ix.length)
-      mount("Street trees and hedges • foliage", leaves, foliage(T), {
+    if (wood) mount("Street trees • bark", wood, bark, {});
+    if (leaves)
+      mount("Street trees and hedges • foliage", leaves, foliage, {
         side: T.DoubleSide,
         alphaTest: 0.38,
       });
-    if (shadows.ix.length)
+    if (shadows)
       mount(
         "Ground shade",
         shadows,
-        shade(T),
+        shade,
         {
           transparent: true,
           depthWrite: false,

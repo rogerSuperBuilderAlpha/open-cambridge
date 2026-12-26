@@ -5,7 +5,11 @@ import * as T from "three";
 import { detailBay, belt } from "./details.js";
 import { storefront } from "./shop.js";
 import { streetDirection, wallSupports, shopClearance } from "./entry.js";
+import { keepShader } from "./window-sky.js";
+import { HOME, SHOP, OFFICE, instanceRooms } from "./rooms.js";
 import { deepBay, entryReveal, depthLimits } from "./depth.js";
+import { homeWindow, joinHomeWalls, windowProfile, profileFinish } from "./residential-windows.mjs";
+import { canvasProfile, opal, workFinish, fittedShop, workDoor, workBay, workCourse, mixedFrame } from "./commercial-front.mjs";
 
 // A parcel use alone does not identify a shop. Require a matching assessment
 // category, a clear parcel association, and a plausible wall on the named street.
@@ -15,11 +19,23 @@ export function shopEvidence(b) {
   if (b.residential || b[2] !== "BLDG" || !b[8]?.[3] || !(b[5]?.[0]?.[1] >= 85)) return false;
   const ground = b.use === "Residential with Ground Floor Commercial";
   const commercial = b.use === "Commercial" || b.use === "Commercial with Residential";
-  return ((commercial || ground) && retail.has(b[7]?.[1])) || (ground && mixed.has(b[7]?.[1]));
+  const category = b[7]?.[1];
+  if (((commercial || ground) && retail.has(category)) || (ground && mixed.has(category))) return true;
+  // A food permit can also describe a canteen inside an office, club, hotel
+  // or factory. Only use it with ground-floor use or a mixed-center assessment.
+  return !!(b.workDetail?.permit && (ground || (commercial && mixed.has(category))) &&
+    ["food", "mixed", "retail"].includes(b.workDetail.kind));
 }
 
-export function shopWall(b, planes, faces, streets, style) {
-  if (!streets?.paths || !shopEvidence(b)) return;
+export function shopWall(b, planes, faces, streets, style, lobby = false) {
+  if (!streets?.paths) return;
+  if (lobby) {
+    // A neutral entrance is not a shop. Still require a strong parcel match
+    // and a compatible ground storey before considering a door.
+    if (!b.workDetail || b.residential || b[2] !== "BLDG" || !(b[5]?.[0]?.[1] >= 85) ||
+        ((b.workDetail.kind === "mixed" || b.homeDetail) &&
+          b.use !== "Residential with Ground Floor Commercial")) return;
+  } else if (!shopEvidence(b)) return;
   const cx = (b.box[0] + b.box[2]) * 0.5,
     cy = (b.box[1] + b.box[3]) * 0.5;
   const road = streetDirection(streets, cx, cy, b.address);
@@ -29,7 +45,8 @@ export function shopWall(b, planes, faces, streets, style) {
     const w = reg.max - reg.min,
       span = w - 0.52,
       end = reg.cut;
-    if (reg.lo > 0.36 || span < 7.2 || span > 56 || end < 9.8) continue;
+    if (reg.lo > 0.36 || span < 7.2 || span > (lobby ? 175 : 56) || end < 9.8 ||
+        (b.workDetail && reg.avenue)) continue;
     const [px, py] = tris[0][0][0],
       d = px * reg.nx + py * reg.ny;
     if (tris.some(([ps]) => ps.some((p) => Math.abs(p[0] * reg.nx + p[1] * reg.ny - d) > 0.045)))
@@ -101,9 +118,9 @@ export function frontageStyle(b, key) {
   return { wall, trim, accent, kind, seed, year: b[7]?.[3] || 0, style: b[7]?.[1] || "" };
 }
 const surfaces = new Map();
-function finish(mat) {
+export function finish(mat) {
   if (!surfaces.has(mat)) {
-    const m = mat.clone();
+    const m = keepShader(mat.clone(), mat);
     m.vertexColors = false;
     m.side = T.FrontSide;
     m.userData.shared = true;
@@ -113,23 +130,29 @@ function finish(mat) {
 }
 export function relief(group, mats, opts = {}) {
   // Near-wall depth (heads, sills, entrance reveals). Mobile limits follow walk.js's 700 px rule.
-  const lim = depthLimits(opts.mobile ?? (globalThis.innerWidth ?? 1024) < 700);
+  const mobile = opts.mobile ?? (globalThis.innerWidth ?? 1024) < 700;
+  const lim = depthLimits(mobile);
   let entries = 0;
   const blocks = [],
     glass = [],
-    footings = [];
+    footings = [],
+    profiles = new Map();
   function flush() {
-    for (const [items, material, isGlass] of [
+    for (const [items, material, isGlass, profile] of [
       [blocks, mats.solid.mat, false],
       [glass, mats.glass.mat, true],
       [footings, mats.brick.mat, false],
+      ...Array.from(profiles, ([name, items]) => [items, name === "opal" ? opal : profileFinish, false, name]),
     ]) {
       if (!items.length) continue;
       const mesh = new T.InstancedMesh(
-        isGlass ? new T.PlaneGeometry() : new T.BoxGeometry(),
-        finish(material),
+        profile === "canvas" ? canvasProfile() : profile === "opal" ? new T.BoxGeometry() :
+          profile ? windowProfile(profile) : isGlass ? new T.PlaneGeometry() : new T.BoxGeometry(),
+        profile ? material : finish(material),
         items.length,
       );
+      if (profile === "canvas" || profile === "opal") mesh.userData.workProfile = profile;
+      else if (profile) mesh.userData.windowProfile = profile;
       const rows = (mesh.userData.instances = new Uint32Array(items.length));
       const m = new T.Matrix4();
       for (let i = 0; i < items.length; i++) {
@@ -139,8 +162,14 @@ export function relief(group, mats, opts = {}) {
         mesh.setColorAt(i, isGlass ? color(c).clone().lerp(color("#eaf1f2"), 0.67) : color(c));
         rows[i] = row;
       }
+      if (isGlass) {
+        // Every pane knows which room it looks into. Both sashes of a window share one.
+        const { room, pane } = instanceRooms(items.map((q) => q[10]), items.map((q) => q[11]));
+        mesh.geometry.setAttribute("room", room);
+        mesh.geometry.setAttribute("pane", pane);
+      }
       mesh.instanceMatrix.needsUpdate = true;
-      mesh.castShadow = !isGlass;
+      mesh.castShadow = !isGlass && profile !== "opal";
       mesh.receiveShadow = true;
       mesh.computeBoundingSphere();
       mesh.name = isGlass ? "Glazing" : "Architectural trim";
@@ -156,7 +185,23 @@ export function relief(group, mats, opts = {}) {
       if (!planes.has(r)) planes.set(r, []);
       planes.get(r).push([pts, s]);
     }
-    const shop = !site && dist < 155 ? shopWall(b, planes, faces, streets, style) : null;
+    const work = b.workDetail && !b.residential && b[2] === "BLDG" ? b.workDetail : null;
+    const scheme = work && workFinish(style, work);
+    const stats = work && { bays: 0, doors: 0, awnings: 0, lights: 0, courses: 0 };
+    const choose = !site && dist < 155;
+    let shop = choose ? shopWall(b, planes, faces, streets, style) : null;
+    const beforeJoin = planes.size;
+    if (b.homeDetail || work) joinHomeWalls(planes, site?.reg, shop?.reg);
+    if (work && choose && !shop && planes.size < beforeJoin) {
+      shop = shopWall(b, planes, faces, streets, style);
+    }
+    const lobby = work && choose && !shop && shopWall(b, planes, faces, streets, style, true);
+    // A broad mixed-use frontage can support glazing even if there is no
+    // safe place to project a canopy. Require the explicit ground-floor
+    // category and the addressed street. Never infer a shop or door here.
+    const street = work && !site && streets?.paths && b[5]?.[0]?.[1] >= 85 &&
+      b.use === "Residential with Ground Floor Commercial" &&
+      streetDirection(streets, cx, cy, b.address);
     let placed = 0;
     // Centroids of the two south dormer front faces from tile E-3. Each face
     // has multiple nearly parallel triangles, so mark one window per dormer.
@@ -173,7 +218,8 @@ export function relief(group, mats, opts = {}) {
         const nx = -0.344,
           ny = -0.939;
         const draw = (a, z, k, u, v, dep, c, arr = blocks) =>
-          arr.push([row, X - ny * a + nx * k, Y + nx * a + ny * k, 31.52 + z, nx, ny, u, v, dep, c]);
+          arr.push([row, X - ny * a + nx * k, Y + nx * a + ny * k, 31.52 + z, nx, ny, u, v, dep, c,
+            [9, 8.5, X, HOME], [a, z + 4.4, u, v]]);
         draw(0, 0, 0.15, 3.85, 4.95, 0.33, style.trim);
         for (const t of [-1, 1]) {
           draw(0, t * 1.07, 0.354, 3.18, 2.11, 1, "#314954", glass);
@@ -217,6 +263,8 @@ export function relief(group, mats, opts = {}) {
         });
       let mid = (r.min + r.max) / 2,
         bottom = low;
+      const kind = style.kind === "glass" || style.kind === "metal" || !b.residential ? OFFICE : HOME;
+      let room = null;
       function put(arr, a, h, depth, width, height, thick, c) {
         if (
           width <= 0 ||
@@ -237,20 +285,37 @@ export function relief(group, mats, opts = {}) {
           height,
           thick,
           c,
+          ...(arr === glass ? [room ?? [width + 4.5, bh, row + mid, kind], [room ? a : 0, h, width, height]] : []),
         ]);
       }
-      const box = (a, z, k, u, v, w, c) => put(blocks, a, z, k, u, v, w, c);
+      const box = (a, z, k, u, v, w, c, profile) => {
+        if (profile && !profiles.has(profile)) profiles.set(profile, []);
+        put(profile ? profiles.get(profile) : blocks, a, z, k, u, v, w, c);
+      };
       const pane = (a, z, k, u, v, c) => put(glass, a, z, k, u, v, 1, c);
       const whole = (z, l = r.min + 0.1, h = r.max - 0.1) =>
         covered(l, z) && covered(h, z) && covered((l + h) / 2, z);
       const retailWall = shop?.reg === r;
-      if (!retailWall && whole(0.65) && w < 120) {
+      const entranceWall = lobby?.reg === r;
+      const offset = side * (d - cx * r.nx - cy * r.ny);
+      const publicFront = street?.named && r.lo <= .36 && offset > 3 &&
+        nx * street.dx + ny * street.dy >= .865 && street.d - offset >= 8 && street.d - offset < 55;
+      // Seat the lobby at the threshold instead of continuing a raised
+      // water table through the doors. Terrain extends this course downhill.
+      if (entranceWall) put(footings, 0, .152-low, .04, w-.52, .31, .13, scheme.cap);
+      if (!retailWall && !entranceWall && whole(0.65) && w < 120) {
         put(footings, 0, -low * 0.5, 0.04, w, low, 0.13, "#d0b6ab");
         box(0, 0.04, 0.09, w, 0.16, 0.2, style.trim);
         if (near && style.kind === "wood" && whole(end - 0.35)) {
           for (const sn of [-1, 1])
             box(sn * (w / 2 - 0.12), (end - low) * 0.5, 0.055, 0.28, end - low, 0.14, style.trim);
         }
+      }
+      if (work?.kind === "mixed" && !site && !retailWall && !entranceWall && !r.avenue &&
+          w >= 9 && w <= 110 && count >= 2 && r.lo < .35 &&
+          whole(end-.25) && whole(end-1.3) && wallSupports(tris, mid, w-.15, end-.16)) {
+        mixedFrame(style, scheme, box, w, end-low, near);
+        stats.frames = (stats.frames || 0) + 1;
       }
       if (row === 8639 && b[9]?.name === "Longfellow House") {
         const bays = longfellowFront({
@@ -294,25 +359,33 @@ export function relief(group, mats, opts = {}) {
           const start = glass.length;
           for (let j = 0; j < n; j++) {
             mid = center - side * (j + 0.5 - n * 0.5) * slot;
-            storefront(
-              {
-                ...p,
-                width: slot - 0.04,
-                height,
-                seed: style.seed + j * 71,
-                door: j === Math.floor(n / 2),
-              },
-              box,
-              pane,
-            );
+            room = [slot - 0.1, height, (style.seed % 997) + j * 7.3, SHOP];
+            const shopBay = {
+              ...p,
+              width: slot - 0.04,
+              height,
+              seed: style.seed + j * 71,
+              door: j === Math.floor(n / 2),
+              fittedAwning: !!work,
+            };
+            storefront(shopBay, box, pane);
+            if (work) fittedShop(shopBay, scheme, box, stats);
           }
+          if (work) {
+            stats.bays += n;
+            stats.doors++;
+          }
+          room = null;
           b.shop = { bays: n, panes: glass.length - start, doors: 1 };
           continue;
         }
         const top = bottom + bh,
           entry = site && r === site.reg && bottom < site.top + 0.2;
         if (whole(top - 0.45) && w > 3 && w < 135 && (!entry || site.top < top - 0.9)) {
-          belt({ ...p, height: bh }, box);
+          if (work && !entry && !r.avenue && level === 0 && (count > 1 || work.kind === "mixed") && whole(top - .1)) {
+            workCourse({ ...p, height: bh }, scheme, box, near);
+            stats.courses++;
+          } else belt({ ...p, height: bh }, box);
         }
         const ranges = entry
           ? [
@@ -329,22 +402,45 @@ export function relief(group, mats, opts = {}) {
             mid = l + slot * (i + 0.5);
             p.width = Math.min(10.9, slot - 0.22);
             if (p.width < 3.2) continue;
-            const span = Math.min(2.32, p.width * 0.445);
-            if (
-              ![bottom + 0.7, bottom + bh / 2, top - 0.65].every((z) =>
-                whole(z, mid - span, mid + span),
-              )
-            )
-              continue;
+            const commercial = work && !r.avenue && ((work.kind !== "mixed" && !b.homeDetail) ||
+              ((entranceWall || publicFront) && level === 0));
+            const supported = span => whole(bottom + .7, mid - span, mid + span) &&
+              whole(bottom + bh / 2, mid - span, mid + span) &&
+              whole(top - .65, mid - span, mid + span);
+            const wide = commercial && supported(p.width * .5);
+            if (!wide && !supported(Math.min(2.32, p.width * .445))) continue;
             p.seed = (style.seed + level * 109 + i * 31) >>> 0;
-            const deep = p.quality && dist < lim.bayFt ? deepBay(box, pane, lim) : null;
-            detailBay(p, deep ? deep.box : box, deep ? deep.pane : pane);
-            deep?.flush();
+            room = [Math.max(slot - 0.3, p.width), bh, (p.seed % 9973) * 0.37, kind];
+            const enhanced = p.quality && dist < lim.bayFt;
+            if (wide) {
+              const [ex, ey] = opts.eye || [cx, cy];
+              const close = near && Math.hypot(r.nx*d+r.ny*mid-ex, r.ny*d-r.nx*mid-ey, bottom) <
+                (mobile ? 60 : 110);
+              if (entranceWall && level === 0 && i === Math.floor(n/2)) {
+                bottom = .31;
+                room[1] = lobby.height;
+                workDoor({ ...p, height: lobby.height }, scheme, box, pane, stats);
+                bottom = low;
+              } else {
+                workBay({ ...p, height: Math.min(14,bh) }, scheme, box, pane, close);
+              }
+              stats.bays++;
+            } else if (b.homeDetail && p.quality) {
+              const [ex, ey] = opts.eye || [cx, cy];
+              const range = Math.hypot(r.nx*d+r.ny*mid-ex, r.ny*d-r.nx*mid-ey, bottom);
+              homeWindow(p, style.seed, box, pane, enhanced ? lim : null, range < (mobile ? 60 : 110));
+            } else {
+              const deep = enhanced ? deepBay(box, pane, lim) : null;
+              detailBay(p, deep ? deep.box : box, deep ? deep.pane : pane);
+              deep?.flush();
+            }
+            room = null;
             placed++;
           }
         }
       }
     }
+    if (stats && (stats.bays || stats.courses || stats.frames)) b.workFront = stats;
     return placed;
   }
   return { building, flush };

@@ -1,3 +1,8 @@
+import { createTrips } from "./trips.js";
+import { busLayer as loadBuses, placeOnRoute } from "./bus.js";
+import { railLayer as loadRail, staleReport } from "./rail.js";
+import { isRail, validId } from "./trip-data.js";
+
 // North-up State Plane Massachusetts Mainland, US survey feet. All overlays
 // share one transform. Reuse the last exact map extent while a new one loads.
 const $ = (id) => document.getElementById(id),
@@ -21,14 +26,6 @@ const bands = [
   ["#9b9d96", "No 3D match"],
   ["#f03758", "Review date"],
 ];
-const norm = (s) =>
-  String(s || "")
-    .toLowerCase()
-    .replace(/street\b/g, "st")
-    .replace(/avenue\b/g, "ave")
-    .replace(/massachusetts\b/g, "mass")
-    .replace(/road\b/g, "rd")
-    .replace(/[^a-z0-9]/g, "");
 const box = (polys) => {
   let l = Infinity,
     r = -Infinity,
@@ -65,6 +62,25 @@ let W,
   zoomReady = false;
 let conflicts = [],
   reviewIndex = -1;
+let mapSearch = () => [],
+  doors = new Map(),
+  found = [],
+  addressUi = null;
+const escapeHtml = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+async function unpack(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw Error("Missing " + url);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (bytes[0] !== 31) return JSON.parse(new TextDecoder().decode(bytes));
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).json();
+}
+function showLotAddresses(p) {
+  const el = $("lotAddresses");
+  el.replaceChildren();
+  if (!p || !addressUi) return;
+  el.innerHTML = addressUi.addressList(doors.get(p[2]), p[0], escapeHtml);
+}
 const layers = {},
   flight = Object.create(null),
   params = new URLSearchParams(location.hash.slice(1));
@@ -123,8 +139,51 @@ function base(view) {
         z > 0.11 ? "#a8bbad" : null,
         0.75,
       );
+  const square = z > 0.34 ? squareDrawing() : null;
+  if (square) squareGround();
   for (const b of B)
-    if (visible(b.box, view)) paths(b[3], "#c4c2b6", z > 0.28 ? "#918977" : null, 0.72);
+    if (visible(b.box, view)) {
+      const known = square?.atlasColor(b);
+      paths(b[3], known ? "#" + known : "#c4c2b6", z > 0.28 ? "#918977" : null, 0.72);
+    }
+  if (square) squareNames(square.names);
+}
+// Brick paving and place names at Harvard Square on the vector map (walk/HARVARD-SQUARE.md).
+let brick, drawing, drawingLoading;
+function squareDrawing() {
+  if (Math.hypot(x + 1960, y + 1600) > 2600) return null;
+  drawingLoading ??= Promise.all([
+    import("./harvard-square-data.mjs"),
+    fetch("walk/harvard-square.json").then((r) => (r.ok ? r.json() : null)),
+  ]).then(([module, paving]) => {
+    [drawing, brick] = [module, paving];
+    paint();
+  }).catch(() => {});
+  return drawing;
+}
+function squareGround() {
+  for (const poly of brick?.brick || []) paths([poly], "#dfa793");
+}
+function squareNames(names) {
+  ctx.save();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  for (const [name, east, north, angle] of names) {
+    const road = angle !== undefined;
+    if (!road && z < 0.6) continue;
+    ctx.save();
+    ctx.translate(W / 2 + (east - x) * z, H / 2 - (north - y) * z);
+    if (road) ctx.rotate((angle * Math.PI) / 180);
+    ctx.font = (road ? "600 12px" : "700 11px") + " system-ui";
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = "#fffdf4ee";
+    ctx.fillStyle = road ? "#345658" : "#6d2a19";
+    ctx.strokeText(name, 0, 0);
+    ctx.fillText(name, 0, 0);
+    ctx.restore();
+  }
+  ctx.restore();
 }
 function placeRaster(asset) {
   const [l, s, r, n] = asset.view;
@@ -133,6 +192,118 @@ function placeRaster(asset) {
 let transitLayer, transitLoading, transitKey;
 let railLayer, railLoading;
 let busLayer, busLoading, busWanted = "";   // the route from the link, until the route list loads
+let bikesLayer, bikesLoading, bikesRequest = 0;
+// Keep a selection by feed ID even when it pans out of view. MBTA stops and
+// historical stations are static, bike counts and vehicle reports can change.
+function setTransitPick(pick, found) {
+  // Updating the text must not remove a source link under keyboard focus.
+  const same = (found?.vehicleId && found.vehicleId === pick.dataset.vehicle) ||
+    (found?.stationId && found.stationId === pick.dataset.station);
+  if (same &&
+      found.sources.length === pick.children.length &&
+      found.sources.every((source, i) => pick.children[i].href === new URL(source.url || source).href)) {
+    pick.firstChild.textContent = found.text + " ";
+    return;
+  }
+  delete pick.dataset.vehicle;
+  delete pick.dataset.station;
+  if (!found) return void (pick.textContent = "");
+  if (found.vehicleId) pick.dataset.vehicle = found.vehicleId;
+  if (found.stationId) pick.dataset.station = found.stationId;
+  pick.textContent = found.text + " ";
+  for (const source of found.sources) {
+    const url = source.url || source;
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.textContent = new URL(url).hostname + " ↗";
+    pick.append(link, " ");
+  }
+}
+function refreshTransitPick(pick, layer) {
+  if (pick.dataset.vehicle) setTransitPick(pick, layer.vehicleHit(pick.dataset.vehicle));
+  if (pick.dataset.station) setTransitPick(pick, layer.stationHit(pick.dataset.station));
+  const tip = $("railTip");
+  if (tip.dataset.live === pick.id) tip.hidden = true;
+}
+
+// The board temporarily shows both networks. Keep the visitor's previous
+// layers and history year when they return to the parcel controls.
+let previousLayers, delayColor, marker;
+function mapLayers() {
+  return { rail: $("rail").checked, mode: railMode(), bus: $("bus").checked,
+    route: busWanted || $("busRoute").value, compare };
+}
+function liveMap() {
+  if (previousLayers) {
+    if (!$("rail").checked) { $("rail").checked = true; enableRail("live"); }
+    if (!$("bus").checked) { $("bus").checked = true; enableBus(); }
+    return;
+  }
+  previousLayers = mapLayers();
+  closeShopCard();
+  $("railTip").hidden = true;
+  $("rail").checked = $("bus").checked = true;
+  if (compare) { compare = false; show(); }
+  if (!previousLayers.rail || previousLayers.mode !== "live") enableRail("live");
+  if (!previousLayers.bus || previousLayers.route) enableBus("");
+}
+function restoreMap() {
+  marker = null;
+  if (!previousLayers) return;
+  const saved = previousLayers, current = mapLayers();
+  previousLayers = null;
+  $("rail").checked = saved.rail;
+  $("bus").checked = saved.bus;
+  compare = saved.compare;
+  if (saved.rail !== current.rail || saved.mode !== current.mode) enableRail(saved.mode);
+  if (saved.bus !== current.bus || saved.route !== current.route) enableBus(saved.route);
+  show();
+}
+function locateTrip(point, first) {
+  if (!point) return;
+  marker = point;
+  $("where").value = "custom";
+  if (first) move(...point, innerWidth <= 730 ? 920 : 1700);
+  else if (Math.hypot(point[0] - x, point[1] - y) > 1) { [x, y] = point; changed(); }
+  else paint();
+}
+function trackPosition() {
+  const target = trips.following;
+  if (!target) return;
+  const rail = isRail(target.route), layer = rail ? railLayer : busLayer;
+  const v = layer?.state.live.find(v => v.id === target.vehicleId && v.route === target.route &&
+    v.tripId === target.tripId && !staleReport(v) && v.measured <= Date.now() + 30000);
+  if (!v) {
+    if (layer?.state.liveAt >= target.retrieved || layer?.state.live.some(v =>
+        v.id === target.vehicleId && v.measured >= target.measured && (v.tripId !== target.tripId || staleReport(v)))) {
+      marker = null;
+      trips.stopFollowing("Waiting for a matching vehicle position.");
+    }
+    return;
+  }
+  const at = rail ? v.at : placeOnRoute(layer.routes.get(v.route), v, layer.data.routes.flatMap(r => r.patterns)).at;
+  locateTrip(at, false);
+}
+const trips = createTrips({
+  mode: "map",
+  onFollow(target) { liveMap(); locateTrip(target.at, true); },
+  onLocate(s) { liveMap(); marker = null; locateTrip(s.point, true); paint(); },
+  onLeave() { marker = null; paint(); },
+  onColors(fn) {
+    delayColor = fn;
+    for (const layer of [busLayer, railLayer]) if (layer) layer.state.vehicleColor = fn;
+    paint();
+  },
+  onChange() {
+    if (trips.visible && !previousLayers) liveMap();
+    trackPosition();
+    if (zoomReady) share();
+  },
+  onClose: restoreMap,
+});
+
 function busText() {
   if (!busLayer) return;
   $("busDetail").textContent = busLayer.details();
@@ -140,48 +311,219 @@ function busText() {
   list.replaceChildren(...(r ? busLayer.routeSummary(r) : []).map(t => Object.assign(document.createElement("li"), { textContent: t })));
   list.hidden = !r;
 }
-let busRequest = 0;
-async function enableBus(route) {
-  const request = ++busRequest;
-  if (route) busWanted = route;
-  $("busKey").hidden = !$("bus").checked;
-  if (!$("bus").checked) {
-    busLayer?.stop();
-    $("busPick").textContent = "";
+// Local places (viewer/storefronts.js). ?at=2026-12-28T13:00 previews another time.
+let shopLayer, shopModule, shopLoading, shopTick;
+let shopRequest = 0;
+function closeShopCard() {
+  $("shopCard").hidden = true;
+  if (shopLayer) shopLayer.state.selected = null;
+}
+const shopGroup = () => document.querySelector("#shopKey [data-shops][aria-pressed=true]")?.dataset.shops || "all";
+const shopOpenOnly = () => $("shopsOpen").getAttribute("aria-pressed") === "true";
+function setShopFilter(group, openOnly) {
+  document.querySelectorAll("#shopKey [data-shops]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.shops === group)));
+  $("shopsOpen").setAttribute("aria-pressed", String(openOnly));
+}
+function changeShopFilter(group, openOnly) {
+  setShopFilter(group, openOnly);
+  if (shopLayer) Object.assign(shopLayer.state, { group, openOnly });
+  closeShopCard();
+  shopText();
+  paint();
+  share();
+}
+function shopText() {
+  if (!shopLayer) return;
+  const count = shopLayer.counts(), when = shopModule.cambridgeTime(shopLayer.now()), day = shopModule.holiday(when);
+  const { group, openOnly, date } = shopLayer.state;
+  $("shopDetail").textContent = openOnly ? count.open + " open by their listed hours"
+    : count.total + " places, " + count.open + " open now";
+  const notes = [];
+  if (day?.major) notes.push("Few places list their " + day.name + " hours, so most show no status.");
+  if (date) notes.push("Preview for " + shopModule.DAY_NAMES[when.weekday] + " " + shopModule.timeText(when.minutes) + ".");
+  $("shopNote").textContent = notes.join(" ");
+  $("shopNote").hidden = !notes.length;
+  $("shopLegend").replaceChildren(...Object.entries(shopModule.CATEGORIES).map(([key, c]) => {
+    const row = document.createElement("li"), number = document.createElement("span");
+    number.textContent = count.category[key] || 0;
+    row.append(shopModule.icon(key, 22), c.name, number);
+    row.classList.toggle("off", group !== "all" && c.group !== group);
+    return row;
+  }));
+}
+function openShopCard(items) {
+  shopLayer.state.selected = items[0].key;
+  shopModule.showPlaces($("shopCardBody"), items, shopLayer.data, { date: shopLayer.now(),
+    preview: !!shopLayer.state.date,
+    links: (item) => shopModule.placeLinks(item, true, new URLSearchParams(location.search).get("at")) });
+  $("shopCard").hidden = false;
+  $("shopCard").scrollTop = 0;
+  paint();
+}
+async function enableShops() {
+  const request = ++shopRequest;
+  $("shopKey").hidden = !$("shops").checked;
+  clearTimeout(shopTick);
+  if (!$("shops").checked) {
+    closeShopCard();
     $("railTip").hidden = true;
     return paint();
   }
   try {
-    busLoading ??= import("./bus.js").then(m => m.busLayer());
+    shopLoading ??= import("./storefronts.js").then(async (m) => {
+      const layer = await m.storefrontLayer();
+      layer.state.date = m.fromCambridge(new URLSearchParams(location.search).get("at"));
+      return [m, layer];
+    });
+    const loaded = await shopLoading;
+    if (request !== shopRequest || !$("shops").checked) return;
+    [shopModule, shopLayer] = loaded;
+  } catch {
+    // A failed load must be retried even if the layer was switched off while waiting.
+    shopLoading = undefined;
+    if (request !== shopRequest) return;
+    $("shops").checked = false;
+    $("shopKey").hidden = true;
+    $("shopError").hidden = false;
+    share();
+    return;
+  }
+  $("shopError").hidden = true;
+  Object.assign(shopLayer.state, { group: shopGroup(), openOnly: shopOpenOnly() });
+  // Open and closed change with the clock.
+  function tick() {
+    if (!$("shopCard").hidden) shopModule.refreshPlaces($("shopCardBody"), shopLayer.now());
+    $("railTip").hidden = true;
+    shopText();
+    paint();
+    if (!shopLayer.state.date) shopTick = setTimeout(tick, 60000 - Date.now() % 60000);
+  }
+  tick();
+}
+let busRequest = 0;
+async function enableBus(route) {
+  const request = ++busRequest;
+  if (route !== undefined) {
+    busWanted = route;
+    $("busRoute").value = route;
+    setTransitPick($("busPick"), null);
+  }
+  $("busKey").hidden = !$("bus").checked;
+  if (!$("bus").checked) {
+    busLayer?.stop();
+    setTransitPick($("busPick"), null);
+    $("railTip").hidden = true;
+    return paint();
+  }
+  try {
+    busLoading ??= loadBuses();
     const loaded = await busLoading;
     if (request !== busRequest || !$("bus").checked) return;
     busLayer = loaded;
+    busLayer.state.vehicleColor = delayColor;
   } catch {
-    if (request !== busRequest) return;
     busLoading = undefined;
+    if (request !== busRequest) return;
     $("bus").checked = false;
     $("busKey").hidden = true;
     $("busError").hidden = false;
+    if (trips.following && !isRail(trips.following.route)) trips.stopFollowing("Bus layer unavailable. Select Follow to retry.");
+    share();
     return;
   }
   $("busError").hidden = true;
   if ($("busRoute").options.length < 2)
     for (const r of busLayer.data.routes)
       $("busRoute").append(new Option(r.name + " · " + r.long_name, r.id));
-  if (busWanted && busLayer.routes.has(busWanted)) $("busRoute").value = busWanted;
+  if (busWanted) $("busRoute").value = busLayer.routes.has(busWanted) ? busWanted : "";
   busWanted = "";
   busLayer.state.route = $("busRoute").value;
   busLayer.state.onchange = () => {
-    if (busLayer.state.error) {
-      $("busPick").textContent = "";
-      $("railTip").hidden = true;
-    }
+    refreshTransitPick($("busPick"), busLayer);
+    trackPosition();
     busText();
     paint();
   };
   busLayer.start();
   busText();
   paint();
+}
+// Request Bluebikes data only while the bike share layer is enabled.
+async function enableBikes() {
+  const request = ++bikesRequest;
+  $("bikesKey").hidden = !$("bikes").checked;
+  $("bikesError").hidden = true;
+  if (!$("bikes").checked) {
+    bikesLayer?.stop();
+    setTransitPick($("bikesPick"), null);
+    $("railTip").hidden = true;
+    return paint();
+  }
+  try {
+    bikesLoading ??= import("./bikes.js").then(m => m.bikesLayer());
+    const loaded = await bikesLoading;
+    if (request !== bikesRequest || !$("bikes").checked) return;
+    bikesLayer = loaded;
+  } catch {
+    bikesLoading = undefined;
+    if (request !== bikesRequest) return;
+    $("bikes").checked = false;
+    $("bikesKey").hidden = true;
+    $("bikesError").hidden = false;
+    share();
+    return;
+  }
+  bikesLayer.state.onchange = () => {
+    refreshTransitPick($("bikesPick"), bikesLayer);
+    $("bikesDetail").textContent = bikesLayer.details();
+    paint();
+  };
+  bikesLayer.start();
+  bikesLayer.state.onchange();
+}
+// A what-if for Harvard Square (viewer/car-free.js), kept apart from the mapped streets.
+let squareLayer, squareLoading, squareRequest = 0;
+const squareView = () => document.querySelector("#squareKey [aria-pressed=true]")?.dataset.square || "car-free";
+function setSquare(view) {
+  document.querySelectorAll("#squareKey [data-square]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.square === view)));
+  $("squareFlows").hidden = view === "today";
+  $("squareLanes").hidden = $("squareBuses").hidden = view !== "car-free";
+  $("squareBlock").hidden = view !== "brattle";
+  $("squareWalk").href = "walk.html?square=" + view + (view === "brattle" ? "#street=brattle" : "#street=harvard");
+  $("squareWalk").textContent = { today: "Walk the Square today", brattle: "Walk the Brattle block version", "car-free": "Walk the car-free Square" }[view] + " →";
+  $("squareNow").hidden = view !== "today";
+  $("squarePick").textContent = "";
+  $("railTip").hidden = true;
+  if (squareLayer) squareLayer.state.view = view;
+  paint();
+}
+async function enableSquare(moveCamera = true) {
+  const request = ++squareRequest;
+  $("squareKey").hidden = !$("square").checked;
+  $("squareError").hidden = true;
+  if (!$("square").checked) {
+    $("railTip").hidden = true;
+    return paint();
+  }
+  try {
+    squareLoading ??= import("./car-free.js").then(m => m.carFreeLayer());
+    const loaded = await squareLoading;
+    if (request !== squareRequest || !$("square").checked) return;
+    squareLayer = loaded;
+  } catch {
+    if (request !== squareRequest) return;
+    squareLoading = undefined;
+    $("square").checked = false;
+    $("squareKey").hidden = true;
+    $("squareError").hidden = false;
+    return;
+  }
+  setSquare(squareView());
+  if (moveCamera) {
+    select(-1, null);
+    $("where").value = "custom";
+    move(-1900, -1530, Math.max(2500, (2350 * W) / H));
+  }
 }
 const railMeaning = {
   live: "Live MBTA trains, updated every 15 seconds.",
@@ -230,33 +572,34 @@ function railText() {
 let railRequest = 0;
 async function enableRail(mode) {
   const request = ++railRequest;
+  if (mode) setRailMode(mode, false);
   $("railKey").hidden = !$("rail").checked;
   if (!$("rail").checked) {
     railLayer?.stop();
-    $("railPick").textContent = "";
+    setTransitPick($("railPick"), null);
     $("railTip").hidden = true;
     return paint();
   }
-  if (mode) setRailMode(mode, false);
   try {
-    railLoading ??= import("./rail.js").then(m => m.railLayer());
+    railLoading ??= loadRail();
     const loaded = await railLoading;
     if (request !== railRequest || !$("rail").checked) return;
     railLayer = loaded;
+    railLayer.state.vehicleColor = delayColor;
   } catch {
-    if (request !== railRequest) return;
     railLoading = undefined;
+    if (request !== railRequest) return;
     $("rail").checked = false;
     $("railKey").hidden = true;
     $("railError").hidden = false;
+    if (trips.following && isRail(trips.following.route)) trips.stopFollowing("Train layer unavailable. Select Follow to retry.");
+    share();
     return;
   }
   $("railError").hidden = true;
   railLayer.state.onchange = () => {
-    if (railLayer.state.liveError) {
-      $("railTip").hidden = true;
-      $("railPick").textContent = "";
-    }
+    refreshTransitPick($("railPick"), railLayer);
+    trackPosition();
     railText();
     paint();
   };
@@ -266,12 +609,28 @@ async function enableRail(mode) {
   railText();
   paint();
 }
-// Hovering a train or station shows its card next to the pointer (desktop pointers only).
+function shopHover(a, b) {
+  const items = $("shops").checked && shopLayer?.hit(a, b);
+  if (!items) return null;
+  const [first] = items, more = items.length - 1;
+  return { card: { title: first.name + (more ? " and " + more + " more" : ""),
+    lines: [more ? "Select to see each one." : shopModule.stateOf(first, shopLayer.now()).label] } };
+}
+// Test markers in reverse drawing order, for both clicks and hover.
+function transitHit(a, b) {
+  for (const [id, layer] of [["rail", railLayer], ["bus", busLayer], ["bikes", bikesLayer]]) {
+    const found = $(id).checked && layer?.hit(a, b);
+    if (found) return { id, found };
+  }
+}
 function railHover(e) {
   const tip = $("railTip");
-  const found = e.pointerType === "mouse" && (($("rail").checked && railLayer?.hit(e.offsetX, e.offsetY)) ||
-    ($("bus").checked && busLayer?.hit(e.offsetX, e.offsetY)));
+  if (e.pointerType !== "mouse" || (compare && e.offsetX < W * split)) return void (tip.hidden = true);
+  const live = transitHit(e.offsetX, e.offsetY);
+  const found = live?.found || shopHover(e.offsetX, e.offsetY) ||
+    ($("square").checked && squareLayer?.hit(e.offsetX, e.offsetY));
   if (!found) return void (tip.hidden = true);
+  tip.dataset.live = found.vehicleId || found.stationId ? live.id + "Pick" : "";
   const card = found.card || { title: found.text.split(". ")[0], lines: [found.text.split(". ").slice(1).join(". ")] };
   tip.replaceChildren();
   const title = document.createElement("strong");
@@ -288,13 +647,15 @@ function railHover(e) {
 }
 function setRailMode(mode, apply = true) {
   document.querySelectorAll("#railKey [data-rail]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.rail === mode)));
-  $("railPick").textContent = "";
+  setTransitPick($("railPick"), null);
+  $("railTip").hidden = true;
   if (apply && railLayer) {
     railLayer.setMode(mode);
     railText();
     paint();
-    share();
   }
+  // A mode can be chosen before the route data has finished loading.
+  if (apply) share();
 }
 function inspectTransit(key, moveCamera = true) {
   const f = transitLayer.byKey(key);
@@ -354,6 +715,22 @@ function draw() {
   if (foot) paths(foot[3], "#fff6", "#fffbef", 2.15);
   if ($("evidence").checked) drawEvidence(view);
   if ($("transit").checked) transitLayer?.draw(ctx, W, H, x, y, z, transitKey);
+  if ($("square").checked) squareLayer?.draw(ctx, W, H, x, y, z);
+  if ($("shops").checked) shopLayer?.draw(ctx, W, H, x, y, z);
+  if ($("bikes").checked) bikesLayer?.draw(ctx, W, H, x, y, z);
+  // Keep station names and route numbers legible above the selection ring.
+  if (marker) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(W / 2 + (marker[0] - x) * z, H / 2 - (marker[1] - y) * z, 18, 0, Math.PI * 2);
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = "#fffefa";
+    ctx.stroke();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#075b59";
+    ctx.stroke();
+    ctx.restore();
+  }
   if ($("bus").checked) busLayer?.draw(ctx, W, H, x, y, z);
   if ($("rail").checked) railLayer?.draw(ctx, W, H, x, y, z);
   if (compare) {
@@ -389,22 +766,29 @@ function note(msg) {
 }
 function share() {
   const qs = new URLSearchParams({ x: x.toFixed(1), y: y.toFixed(1), w: Math.round(W / z) });
-  if (compare) {
+  // Encode the user's choices, without the live layers added temporarily by the board.
+  const saved = previousLayers || mapLayers();
+  if (saved.compare) {
     qs.set("year", $("year").value);
     qs.set("split", Math.round(split * 100));
   }
   if ($("evidence").checked) qs.set("evidence", "1");
   if ($("transit").checked) qs.set("transit", transitKey || "1");
-  if ($("bus").checked) qs.set("bus", $("busRoute").value || busWanted || "all");
-  if ($("rail").checked) {
-    qs.set("rail", railMode());
-    if (railMode() === "history") qs.set("ry", railYear());
+  if (saved.bus) qs.set("bus", saved.route || "all");
+  if ($("bikes").checked) qs.set("bikes", "1");
+  if ($("square").checked) qs.set("square", squareView());
+  if (saved.rail) {
+    qs.set("rail", saved.mode);
+    if (saved.mode === "history") qs.set("ry", railYear());
   }
+  if ($("shops").checked) qs.set("shops",
+    [shopGroup() === "all" ? "" : shopGroup(), shopOpenOnly() ? "open" : ""].filter(Boolean).join(".") || "1");
   if (P[selected]) qs.set("lot", P[selected][2]);
   if (foot) qs.set("row", foot[4]);
   if ($("age").checked) qs.set("dates", "1");
   if (!$("lots").checked) qs.set("lots", "0");
   if (!$("air").checked) qs.set("air", "0");
+  trips.writeParams(qs);
   history.replaceState(null, "", "#" + qs);
 }
 async function refresh(n) {
@@ -465,6 +849,7 @@ async function refresh(n) {
   paint();
 }
 function changed(delay = 290) {
+  $("railTip").hidden = true;
   x = bound(x, -13600, 12700);
   y = bound(y, -9350, 9580);
   z = bound(z, Math.min(W / 27000, H / 19600), 4.3);
@@ -747,6 +1132,7 @@ function select(i, b) {
   if (!p && !b) {
     $("sub").textContent = "City inventory";
     $("parcel").textContent = "12,920 parcel polygons";
+    showLotAddresses(null);
     row("Footprint features", format(B.length));
     row("Matched 3D records", "13,567");
     row("From 2010", "11,706");
@@ -756,6 +1142,7 @@ function select(i, b) {
   }
   $("sub").textContent = p ? "Map–lot · " + p[1] : "No parcel match";
   $("parcel").textContent = p?.[0] || b?.[9]?.name || p?.[2] || "Unlabeled footprint";
+  showLotAddresses(p);
   if (p) {
     row("Mapped area", format(p.area) + " ft²");
     row("City land area", p[5] ? format(p[5]) + " ft²" : "Unknown");
@@ -779,6 +1166,7 @@ function select(i, b) {
         "Layer dates describe revisions. Actual survey dates may differ. Parcel areas use the mapped polygon and the city land use record.";
   if (p) {
     link("3D parcel →", "Cambridge.html#" + p[2]);
+    link("Check zoning →", "lots/#" + p[2]);
     const exact = b?.[2] === "BLDG" && b[5][0]?.[0] === i;
     link("Street view →", "walk.html#" + p[2] + (exact ? "~row-" + b[4] : ""));
   }
@@ -794,29 +1182,58 @@ function focus(i, b) {
   $("search").value = "";
   $("suggest").hidden = true;
 }
+function openHit(hit) {
+  trips.close();
+  if (!hit) return;
+  if (hit.point) {
+    select(-1, null);
+    $("where").value = "custom";
+    $("parcel").textContent = hit.label;
+    $("sub").textContent = "Map location";
+    $("explain").textContent = "This City address has no linked parcel. The map is centered on the City's point.";
+    move(hit.point[0], hit.point[1], 380);
+    $("search").value = "";
+    $("suggest").hidden = true;
+    return;
+  }
+  const p = P[hit.lot];
+  const building = hit.building && B.find((b) => b[0] === hit.building && b[5][0]?.[0] === hit.lot);
+  focus(hit.lot, hit.landmark || building || addressUi?.matchingLandmark(p, $("search").value));
+}
 function pick(a, b) {
   if (compare && a < W * split) {
     note("Select a lot on the 2026 side.");
     return;
   }
-  if (($("rail").checked && railLayer) || ($("bus").checked && busLayer)) {
-    const trainHit = $("rail").checked && railLayer?.hit(a, b);
-    const found = trainHit || ($("bus").checked && busLayer?.hit(a, b));
-    if (found) {
-      const pick = $(trainHit ? "railPick" : "busPick");
-      pick.textContent = found.text + " ";
-      for (const source of found.sources) {
-        const url = source.url || source;
-        const link = document.createElement("a");
-        link.href = url;
-        link.target = "_blank";
-        link.rel = "noopener";
-        link.textContent = new URL(url).hostname + " ↗";
-        pick.append(link, " ");
-      }
-      if (innerWidth <= 730) $(pick.id === "busPick" ? "busKey" : "railKey").scrollIntoView({ block: "nearest" });
-      return;
+  const live = transitHit(a, b);
+  if (live) {
+    const { id, found } = live;
+    if (validId(found.stopId)) return trips.open(found.stopId);
+    if (validId(found.vehicle?.tripId) && !staleReport(found.vehicle)) return trips.select(found.vehicle);
+    trips.close();
+    closeShopCard();
+    if (!$(id).checked || (id === "rail" && found.vehicle && railMode() !== "live")) return;
+    setTransitPick($(id + "Pick"), found);
+    $(id + "Key").scrollIntoView({ block: "nearest" });
+    paint();
+    return;
+  }
+  trips.close();
+  if ($("shops").checked && shopLayer) {
+    const items = shopLayer.hit(a, b);
+    if (items) return openShopCard(items);
+    closeShopCard();
+  }
+  const street = $("square").checked && squareLayer?.hit(a, b);
+  if (street) {
+    $("squarePick").textContent = street.text + " ";
+    for (const [url, name] of street.sources) {
+      const link = document.createElement("a");
+      Object.assign(link, { href: url, target: "_blank", rel: "noopener", textContent: name + " ↗" });
+      $("squarePick").append(link, " ");
     }
+    if (innerWidth <= 730) $("squareKey").scrollIntoView({ block: "nearest" });
+    return;
   }
   if ($("transit").checked && transitLayer) {
     const key = transitLayer.hit(a, b);
@@ -855,6 +1272,7 @@ function pick(a, b) {
   paint();
 }
 function splitTo(v) {
+  $("railTip").hidden = true;
   split = bound(v, 0.04, 0.96);
   $("splitter").style.left = split * 100 + "%";
   $("splitter").setAttribute("aria-valuenow", Math.round(split * 100));
@@ -882,6 +1300,8 @@ function show() {
   changed(15);
 }
 function bind() {
+  $("departures").disabled = false;
+  $("departures").onclick = () => trips.open();
   $("review").textContent = "Inspect " + conflicts.length + " date conflicts →";
   $("review").onclick = () => {
     reviewIndex = (reviewIndex + 1) % conflicts.length;
@@ -905,10 +1325,26 @@ function bind() {
   };
   $("evidenceNext").onclick = () => evidenceFocus(evidenceRows[(evidenceRows.indexOf(foot) + 1) % evidenceRows.length]);
   $("transit").onchange = () => enableTransit();
+  $("shops").onchange = () => { enableShops(); share(); };
+  document.querySelectorAll("#shopKey [data-shops]").forEach(b => {
+    b.onclick = () => changeShopFilter(b.dataset.shops, shopOpenOnly());
+  });
+  $("shopsOpen").onclick = () => changeShopFilter(shopGroup(), !shopOpenOnly());
+  $("shopClose").onclick = () => {
+    closeShopCard();
+    paint();
+  };
+  $("shopCard").onkeydown = (e) => {
+    if (e.key === "Escape") $("shopClose").click();
+  };
   $("rail").onchange = () => { enableRail(); share(); };
   $("bus").onchange = () => { enableBus(); share(); };
+  $("bikes").onchange = () => { enableBikes(); share(); };
+  $("square").onchange = () => { enableSquare(); share(); };
+  document.querySelectorAll("#squareKey [data-square]").forEach(b => (b.onclick = () => { setSquare(b.dataset.square); share(); }));
   $("busRoute").onchange = () => {
-    $("busPick").textContent = "";
+    setTransitPick($("busPick"), null);
+    $("railTip").hidden = true;
     if (busLayer) busLayer.state.route = $("busRoute").value;
     busText();
     paint();
@@ -916,6 +1352,8 @@ function bind() {
   };
   document.querySelectorAll("#railKey [data-rail]").forEach(b => (b.onclick = () => setRailMode(b.dataset.rail)));
   $("railYearIn").oninput = () => {
+    setTransitPick($("railPick"), null);
+    $("railTip").hidden = true;
     if (railLayer) railLayer.state.year = railYear();
     railText();
     paint();
@@ -941,7 +1379,7 @@ function bind() {
   };
   $("plus").onclick = () => zoom(1.6);
   $("minus").onclick = () => zoom(1 / 1.6);
-  $("all").onclick = () => place("city");
+  $("all").onclick = () => { trips.close(); place("city"); };
   const divider = $("splitter");
   divider.onpointerdown = (e) => divider.setPointerCapture(e.pointerId);
   divider.onpointermove = (e) => {
@@ -968,6 +1406,7 @@ function bind() {
   };
   const points = new Map();
   let drag;
+  canvas.onpointerleave = () => { $("railTip").hidden = true; };
   canvas.onpointerdown = (e) => {
     canvas.setPointerCapture(e.pointerId);
     points.set(e.pointerId, e);
@@ -981,6 +1420,7 @@ function bind() {
       const r = (v) => Math.hypot(q.offsetX - v.offsetX, q.offsetY - v.offsetY);
       if (r(old) > 4) zoom(r(e) / r(old), (q.offsetX + e.offsetX) / 2, (q.offsetY + e.offsetY) / 2);
     } else {
+      if (trips.following && (!drag || Math.hypot(e.offsetX-drag[0], e.offsetY-drag[1]) >= 5)) trips.stopFollowing();
       x -= (e.offsetX - old.offsetX) / z;
       y += (e.offsetY - old.offsetY) / z;
       $("where").value = "custom";
@@ -1001,6 +1441,7 @@ function bind() {
     if (e.key === "+" || e.key === "=") zoom(1.6);
     if (e.key === "-") zoom(1 / 1.6);
     if (e.key.startsWith("Arrow")) {
+      if (trips.following) trips.stopFollowing();
       e.preventDefault();
       x += (({ ArrowLeft: -1, ArrowRight: 1 }[e.key] || 0) * 100) / z;
       y += (({ ArrowUp: 1, ArrowDown: -1 }[e.key] || 0) * 100) / z;
@@ -1011,36 +1452,40 @@ function bind() {
     list = $("suggest");
   q.oninput = () => {
     list.replaceChildren();
-    const s = norm(q.value);
-    if (!s) {
+    found = [];
+    if (!q.value.trim()) {
       list.hidden = true;
       return;
     }
-    const rank = [];
-    P.forEach((p, i) => {
-      const a = p.terms;
-      if (a.some((t) => t.includes(s)))
-        rank.push([a.includes(s) ? 0 : a.some((t) => t.startsWith(s)) ? 1 : 2, i]);
-    });
-    rank.sort((a, b) => a[0] - b[0]);
-    for (const [, i] of rank.slice(0, 10)) {
-      const p = P[i],
+    found = mapSearch(q.value, 10);
+    for (const [n, hit] of found.entries()) {
+      const p = P[hit.lot],
         b = document.createElement("button");
-      b.textContent = (p[0] || p[2]) + " · " + p[1];
-      const landmark = p.landmarks?.find((t) =>
-        [t[9].name, t[9].address].some((v) => norm(v).includes(s)),
-      );
-      if (landmark) b.textContent = landmark[9].name + " · " + (landmark[9].address || p[0]);
-      b.onclick = () => focus(i, landmark);
+      b.dataset.hit = n;
+      const landmark = hit.landmark || addressUi?.matchingLandmark(p, q.value);
+      b.textContent = landmark
+        ? landmark[9].name + " · " + (landmark[9].address || p[0])
+        : (hit.label || p?.[0] || p?.[2] || "") + " · " + (hit.point ? "Map location" : p[1]);
+      b.onclick = () => openHit(hit);
       list.append(b);
     }
-    if (!rank.length) list.textContent = "No matching parcel";
+    if (!found.length) list.textContent = "No matching parcel";
     list.hidden = false;
   };
   q.onkeydown = (e) => {
-    if (e.key === "Enter") list.querySelector("button")?.click();
-    if (e.key === "Escape") list.hidden = true;
+    if (!list.hidden && !e.isComposing && e.key === "Enter") {
+      const btn = list.querySelector("button");
+      if (!found[btn?.dataset.hit]?.elsewhere) btn?.click();
+    }
   };
+  import("./search-keys.mjs").then(({ bindSearchKeys }) => {
+    bindSearchKeys(q, list, {
+      close: () => {
+        list.hidden = true;
+      },
+      open: () => !list.hidden,
+    });
+  });
   document.addEventListener("pointerdown", (e) => {
     if (!e.target.closest("#searchBox")) list.hidden = true;
   });
@@ -1062,18 +1507,13 @@ async function init() {
   for (const poly of water) poly.box = box([poly]);
   for (const p of P) {
     p.box = box(p[8]);
-    p.terms = [p[0], p[1], p[2]].map(norm);
     p.area = p[9];
   }
   for (const b of B) {
     b.box = box(b[3]);
     const p = P[b[5][0]?.[0]];
     if (!p) continue;
-    if (b[9]?.name) {
-      p.terms.push(norm(b[9].name));
-      if (b[9]?.address) p.terms.push(norm(b[9].address));
-      (p.landmarks ??= []).push(b);
-    }
+    if (b[9]?.name) (p.landmarks ??= []).push(b);
     const score = (b[2] === "BLDG" ? 1e8 : 0) + (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]);
     if (!p.main || score > p.score) {
       p.main = b;
@@ -1083,6 +1523,15 @@ async function init() {
   conflicts = B.filter((b) => band(b) === 5 && b[5]?.length).sort(
     (a, b) => (b[9]?.completed || 0) - (a[9]?.completed || 0) || a[4] - b[4],
   );
+  addressUi = await import("./baseline-search.mjs");
+  mapSearch = addressUi.createMapSearch(P, B);
+  addressUi.placeAddressTip();
+  unpack("walk/addresses.json.gz").then((addresses) => {
+    mapSearch = addressUi.createMapSearch(P, B, addresses);
+    doors = addressUi.addressesByLot(addresses);
+    showLotAddresses(P[selected]);
+    if (document.activeElement === $("search") && $("search").value) $("search").oninput();
+  }).catch((e) => console.warn("Address list unavailable", e));
   resize();
   bind();
   zoomReady = true;
@@ -1115,6 +1564,21 @@ async function init() {
     $("bus").checked = true;
     enableBus(params.get("bus") === "all" ? "" : params.get("bus"));
   }
+  if (params.get("bikes") === "1") {
+    $("bikes").checked = true;
+    enableBikes();
+  }
+  if (params.has("shops")) {
+    $("shops").checked = true;
+    const wanted = params.get("shops").split(".");
+    setShopFilter(["food", "shops"].find(g => wanted.includes(g)) || "all", wanted.includes("open"));
+    enableShops();
+  }
+  if (params.has("square")) {
+    $("square").checked = true;
+    setSquare(["today", "brattle"].includes(params.get("square")) ? params.get("square") : "car-free");
+    enableSquare(!params.has("x") && !params.has("departures") && !params.has("trip"));
+  }
   if (params.has("rail")) {
     $("rail").checked = true;
     if (params.has("ry")) railWanted = +params.get("ry") || railWanted;
@@ -1122,10 +1586,17 @@ async function init() {
   }
   if (params.has("transit")) {
     $("transit").checked = true;
-    enableTransit(params.get("transit"), i < 0 && !params.has("x") && !params.has("place"));
+    enableTransit(params.get("transit"), i < 0 && !params.has("x") && !params.has("place") &&
+      !params.has("departures") && !params.has("trip"));
   }
   show();
   if (!$("air").checked && !compare) note("");
+  trips.startFromUrl(params);
+  addEventListener("hashchange", () => {
+    const next = new URLSearchParams(location.hash.slice(1));
+    if (next.has("departures") || next.has("trip")) trips.startFromUrl(next);
+    else trips.close();
+  });
   loadEvents().catch(() => evidenceUnavailable("Site history"));
   loadAssessments().catch(() => evidenceUnavailable("Assessment profiles"));
 }
